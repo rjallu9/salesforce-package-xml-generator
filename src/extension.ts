@@ -67,7 +67,11 @@ export function activate(context: vscode.ExtensionContext) {
 						
 						if(message.refresh || !fs.existsSync(orgsListPath)) {
 							getAuthOrgs().then((result:any) => {
-								panel.webview.postMessage({command: 'orgsList', orgs: orgsList});		
+								if(orgsList.length === 0) {
+									panel.webview.postMessage({ command: 'error', message:'No authorized orgs found. Please authorize an org using Salesforce CLI.'});
+								} else {
+									panel.webview.postMessage({command: 'orgsList', orgs: orgsList});	
+								}
 							}).catch((error) => {
 								panel.webview.postMessage({ command: 'error', message:`Unable to load authorized orgs. ${error}`});
 							});	
@@ -497,52 +501,99 @@ function getAuthOrgs() {
 					const orgs = [];
 					const orgIds:string[] = [];
 					orgs.push(...(data.other || []), ...(data.sandboxes || []), ...(data.nonScratchOrgs || []), ...(data.devHubs || []), ...(data.scratchOrgs || []));
-					const newOrgs = orgs.filter((org: any) => {
+					orgsList = [];
+					const activeOrgs = orgs.filter((org: any) => {
 						const isConnected = org.connectedStatus === 'Connected' || org.status === 'Active';
-						const isNew = !orgsList.find((o: any) => o.orgId === org.orgId);
 						const isUnique = !orgIds.includes(org.orgId);
-						if (isConnected && isNew && isUnique) {
+						if (isConnected && isUnique) {
 							orgIds.push(org.orgId);
 							return true;
 						}
 						return false;
 					});
-					if (newOrgs.length === 0) {
-						resolve(orgsList); // nothing new to fetch
+					if (activeOrgs.length === 0) {
+						resolve(orgsList);
 						return;
 					}
 
-					// Run all org display calls in parallel
-					const displayPromises = newOrgs.map((org: any) => {
-						return new Promise<void>((res) => {
-							exec(`sf org display --target-org ${org.username} --verbose --json`, (err: any, out: any) => {
+					const displayPromises = activeOrgs.map((org: any) => {
+						if(org.accessToken.indexOf('REDACTED') >= 0) {
+							const urlPromise = new Promise<any>((res, rej) => {
+								exec(`sf org auth show-sfdx-auth-url --target-org ${org.username} --json`, (err: any, out: any) => {
 									if (err) {
-										res(); // don't reject — skip this org
+										rej(err);
 										return;
 									}
 									try {
-										const display = JSON.parse(out).result;
-										const sfdxAuthUrl = display.sfdxAuthUrl || '';
-										const refreshToken = sfdxAuthUrl.substring(sfdxAuthUrl.indexOf('::') + 2, sfdxAuthUrl.lastIndexOf('@'));
-										if (refreshToken) {
-											orgsList.push({
-												name: `${org.alias}(${org.username})`,
-												alias: org.alias,
-												orgId: org.orgId,
-												instanceUrl: display.instanceUrl,
-												apiVersion: display.apiVersion,
-												refreshToken,
-												accessToken:display.accessToken
-											});
-										}
+										res(JSON.parse(out).result);
 									} catch (e) {
+										rej(e);
 									}
-									res();
-								}
-							);
-						});
+								});
+							});
+
+							const tokenPromise = new Promise<any>((res, rej) => {
+								exec(`sf org auth show-access-token --target-org ${org.username} --json`, (err: any, out: any) => {
+									if (err) {
+										rej(err);
+										return;
+									}
+									try {
+										res(JSON.parse(out).result);
+									} catch (e) {
+										rej(e);
+									}
+								});
+							});
+
+							return Promise.all([urlPromise, tokenPromise])
+								.then(([urlResult, tokenResult]) => {
+									const refreshToken = (urlResult.sfdxAuthUrl || '').split('@')[0].split(':').pop();
+									const accessToken = tokenResult.accessToken;
+									if (refreshToken && accessToken) {
+										orgsList.push({
+											name: `${org.alias}(${org.username})`,
+											alias: org.alias,
+											orgId: org.orgId,
+											instanceUrl: org.instanceUrl,
+											apiVersion: org.instanceApiVersion,
+											refreshToken,
+											accessToken
+										});
+									}
+								})
+								.catch(() => {});
+						} else {
+							return new Promise<void>((res) => {
+								exec(`sf org display --target-org ${org.username} --verbose --json`, (err: any, out: any) => {
+										if (err) {
+											res();
+											return;
+										}
+										try {
+											const display = JSON.parse(out).result;
+											const sfdxAuthUrl = display.sfdxAuthUrl || '';
+											const refreshToken = sfdxAuthUrl.substring(sfdxAuthUrl.indexOf('::') + 2, sfdxAuthUrl.lastIndexOf('@'));
+											if (refreshToken) {
+												orgsList.push({
+													name: `${org.alias}(${org.username})`,
+													alias: org.alias,
+													orgId: org.orgId,
+													instanceUrl: display.instanceUrl,
+													apiVersion: display.apiVersion,
+													refreshToken,
+													accessToken:display.accessToken
+												});
+											}
+										} catch (e) {
+										}
+										res();
+									}
+								);
+							});
+						}
 					});
-					// Wait for ALL display calls to finish, then resolve
+
 					Promise.all(displayPromises).then(() => {							
 						const dir = path.dirname(orgsListPath);
 						if (!fs.existsSync(dir)) {
